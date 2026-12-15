@@ -9,7 +9,9 @@ jobs:
     uses: nuvigant/actions/.github/workflows/docker-build-and-push.yml@master
     with:
       tag: prod
+      deploy: true   # update the Swarm service via Portainer, pinned to the pushed digest
     secrets:
-      username: ${{ secrets.DOCKER_USERNAME }}
       DOCKER_PAT: ${{ secrets.DOCKER_PAT }}
+      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
       SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
+      PORTAINER_WEBHOOK_URL: ${{ secrets.PORTAINER_WEBHOOK_URL }}
