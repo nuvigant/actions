@@ -15,6 +15,12 @@ on:
         description: 'List of build-time variables'
         required: false
         type: string
+      # Deploy to Docker Swarm through the Portainer service webhook, pinned to the pushed digest.
+      deploy:
+        description: 'After the push, update the Swarm service via Portainer with image:tag@digest'
+        required: false
+        default: false
+        type: boolean
     secrets:
       DOCKER_USERNAME: 
         required: true
@@ -22,6 +28,9 @@ on:
         required: true
       SLACK_WEBHOOK:
         required: true
+      PORTAINER_WEBHOOK_URL:
+        description: 'Portainer service webhook URL of the Swarm service (required when deploy is true)'
+        required: false
 jobs:
   slack-notification-start:
     name: Notify Start on Slack
@@ -41,6 +50,8 @@ jobs:
     name: DockerHub Login and Push
     needs: [slack-notification-start]
     runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.docker_build.outputs.digest }}
     steps: 
     - name: Docker Login
       uses: docker/login-action@v1.10.0
@@ -56,10 +67,87 @@ jobs:
         tags: ${{ secrets.DOCKER_USERNAME }}/${{ github.event.repository.name }}:${{ inputs.tag }}
         # 2. PASS THE ARGUMENT HERE
         build-args: ${{ inputs.build-args }}
+  deploy-portainer:
+    name: Deploy to Swarm via Portainer (pinned digest)
+    if: ${{ inputs.deploy }}
+    needs: [build-container]
+    runs-on: ubuntu-latest
+    # One deploy at a time per repo+tag; a newer run replaces a pending one.
+    concurrency:
+      group: portainer-deploy-${{ github.repository }}-${{ inputs.tag }}
+      cancel-in-progress: false
+    env:
+      IMAGE: ${{ secrets.DOCKER_USERNAME }}/${{ github.event.repository.name }}
+      TAG: ${{ inputs.tag }}
+      DIGEST: ${{ needs.build-container.outputs.digest }}
+      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+      DOCKER_PAT: ${{ secrets.DOCKER_PAT }}
+      PORTAINER_WEBHOOK_URL: ${{ secrets.PORTAINER_WEBHOOK_URL }}
+    steps:
+    - name: Validate inputs
+      run: |
+        if [ -z "$PORTAINER_WEBHOOK_URL" ]; then
+          echo "::error::deploy=true but secret PORTAINER_WEBHOOK_URL is not set in this repo/org."
+          exit 1
+        fi
+        echo "::add-mask::$PORTAINER_WEBHOOK_URL"
+        if ! printf '%s' "$DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+          echo "::error::build-push-action did not return a valid image digest (got: '$DIGEST')."
+          exit 1
+        fi
+    - name: Wait until Docker Hub resolves the tag to the pushed digest
+      run: |
+        TOKEN=$(curl -fsS -u "$DOCKER_USERNAME:$DOCKER_PAT" \
+          "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$IMAGE:pull" | jq -r .token)
+        ACCEPT='application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json'
+        current=""
+        for i in $(seq 1 30); do
+          current=$(curl -fsSI -H "Authorization: Bearer $TOKEN" -H "Accept: $ACCEPT" \
+            "https://registry-1.docker.io/v2/$IMAGE/manifests/$TAG" \
+            | tr -d '\r' | awk 'tolower($1)=="docker-content-digest:" {print $2}') || true
+          if [ "$current" = "$DIGEST" ]; then
+            echo "$IMAGE:$TAG resolves to $DIGEST (attempt $i)."
+            exit 0
+          fi
+          echo "attempt $i/30: $IMAGE:$TAG -> '${current:-unknown}', waiting for $DIGEST"
+          sleep 10
+        done
+        echo "::error::$IMAGE:$TAG still resolves to '${current:-unknown}' (expected $DIGEST) after 5 minutes. A newer push may have replaced it; not deploying."
+        exit 1
+    - name: Update the Swarm service through Portainer (tag@digest)
+      run: |
+        case "$PORTAINER_WEBHOOK_URL" in *\?*) sep='&' ;; *) sep='?' ;; esac
+        # ?tag= makes Portainer set Spec.Image to <repo>:<tag>@sha256:<digest> (pinned)
+        # instead of stripping the digest (Portainer 2.21.5 behaviour without ?tag=).
+        url="$PORTAINER_WEBHOOK_URL${sep}tag=$TAG@$DIGEST"
+        for i in 1 2 3; do
+          code=$(curl -sS -o /tmp/portainer_resp -w '%{http_code}' -X POST --max-time 300 "$url" || echo 000)
+          echo "attempt $i: Portainer webhook HTTP $code"
+          case "$code" in
+            200|204)
+              echo "Deployed $IMAGE:$TAG@$DIGEST"
+              {
+                echo "### Portainer deploy"
+                echo "- image: `$IMAGE:$TAG@$DIGEST`"
+                echo "- webhook HTTP: $code"
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0 ;;
+            000|502|503)
+              # Portainer was not reached; retrying cannot cause a double update.
+              sleep 15 ;;
+            *)
+              echo "::error::Portainer webhook failed with HTTP $code. 504 means nginx timed out: Portainer may still have applied the update, verify Spec.Image before re-running."
+              head -c 300 /tmp/portainer_resp || true
+              echo
+              exit 1 ;;
+          esac
+        done
+        echo "::error::Portainer webhook unreachable after 3 attempts."
+        exit 1
   slack-notification-end:
     name: Notify Finish on Slack
-    if: ${{ success() }}
-    needs: [build-container]
+    if: ${{ always() && needs.build-container.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.deploy-portainer.result) }}
+    needs: [build-container, deploy-portainer]
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v2
@@ -75,7 +163,7 @@ jobs:
   slack-notification-fail:
     name: Notify Fail on Slack
     if: ${{ failure() }}
-    needs: [build-container]
+    needs: [build-container, deploy-portainer]
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v2
