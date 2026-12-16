@@ -31,6 +31,9 @@ on:
       PORTAINER_WEBHOOK_URL:
         description: 'Portainer service webhook URL of the Swarm service (required when deploy is true)'
         required: false
+      PORTAINER_WEBHOOK_URL_DEV:
+        description: 'Portainer service webhook URL of the DEV Swarm service. Used instead of PORTAINER_WEBHOOK_URL only when tag is dev.'
+        required: false
 jobs:
   slack-notification-start:
     name: Notify Start on Slack
@@ -82,12 +85,13 @@ jobs:
       DIGEST: ${{ needs.build-container.outputs.digest }}
       DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
       DOCKER_PAT: ${{ secrets.DOCKER_PAT }}
-      PORTAINER_WEBHOOK_URL: ${{ secrets.PORTAINER_WEBHOOK_URL }}
+      # tag 'dev' uses ONLY PORTAINER_WEBHOOK_URL_DEV; any other tag uses PORTAINER_WEBHOOK_URL exactly as before.
+      PORTAINER_WEBHOOK_URL: ${{ (inputs.tag == 'dev' && secrets.PORTAINER_WEBHOOK_URL_DEV) || (inputs.tag != 'dev' && secrets.PORTAINER_WEBHOOK_URL) || '' }}
     steps:
     - name: Validate inputs
       run: |
         if [ -z "$PORTAINER_WEBHOOK_URL" ]; then
-          echo "::error::deploy=true but secret PORTAINER_WEBHOOK_URL is not set in this repo/org."
+          echo "::error::deploy=true but the Portainer webhook secret for tag $TAG (PORTAINER_WEBHOOK_URL, or PORTAINER_WEBHOOK_URL_DEV for tag dev) is not set."
           exit 1
         fi
         echo "::add-mask::$PORTAINER_WEBHOOK_URL"
